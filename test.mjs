@@ -8,10 +8,10 @@ import worker from "./dist/server/index.js";
 const origin = "https://repbish.test";
 const owner = { "oai-authenticated-user-id":"owner-test", "oai-authenticated-user-email":"ignored@repbish.test" };
 const context = { waitUntil(promise) { promise.catch(() => {}); } };
-const testSecret = "whsec_fixture";
+const testSecret = "cbsec_fixture";
 const environment = () => ({
-  DB:localDb(), OWNER_PRIVATE_SETUP:"true", WIRE_WEBHOOK_SECRET:testSecret,
-  WIRE_API_KEY:"fixture", CHECKOUT_ENABLED:"true", BUCKET:{ put:async () => {} }
+  DB:localDb(), OWNER_PRIVATE_SETUP:"true", VERIFY_CALLBACK_SECRET:testSecret,
+  VERIFY_API_KEY:"vrf_fixture", CHECKOUT_ENABLED:"true", BUCKET:{ put:async () => {} }
 });
 function call(env, path, { method = "GET", headers = {}, data, raw } = {}) {
   const body = raw ?? (data === undefined ? undefined : JSON.stringify(data));
@@ -38,11 +38,34 @@ function buyer(id, variant, quantity = 1) {
   return { id, buyer:"Fixture Buyer", phone:"+976 99112233", province:"Улаанбаатар", address:"Test delivery address",
     items:[{ id:variant, quantity }] };
 }
-function wireEvent(env, type, intent, signatureOverride) {
-  const raw = JSON.stringify({ id:"evt_fixture", type, data:intent });
+// Verify.MN signs "<t>.<path>?<query>" of the callback URL it calls.
+function qpayCallback(env, order, invoice, signatureOverride) {
+  const target = "/webhooks/qpay?order=" + order + "&invoiceId=" + invoice.invoiceId + "&status=PAID&amount=" + invoice.amount + "&paidAt=2026-12-08T06:31:02.000Z";
   const timestamp = Math.floor(Date.now() / 1000);
-  const signature = signatureOverride ?? createHmac("sha256",testSecret).update(timestamp + "." + raw).digest("hex");
-  return call(env,"/webhooks/wire",{ method:"POST", raw, headers:{ "WirePayment-Signature":"t=" + timestamp + ",v1=" + signature } });
+  const signature = signatureOverride ?? createHmac("sha256", testSecret).update(timestamp + "." + target).digest("hex");
+  return call(env, target, { headers:{ "x-verify-signature":"t=" + timestamp + ",s=" + signature } });
+}
+// A stand-in for api.verify.mn: QPay invoices that tests can mark paid, and a log of Notify SMS.
+function fakeVerify(t) {
+  const invoices = new Map(), sms = [];
+  let creates = 0;
+  t.mock.method(globalThis, "fetch", async (url, options = {}) => {
+    assert.match(url, /^https:\/\/api\.verify\.mn\//);
+    assert.equal(options.headers.Authorization, "Bearer vrf_fixture");
+    const path = new URL(url).pathname;
+    if (path === "/qpay/invoices") {
+      assert.ok(options.headers["Idempotency-Key"]);
+      const data = JSON.parse(options.body);
+      const invoice = { invoiceId:"inv" + ++creates, status:"OPEN", amount:data.amount, description:data.description, qrImage:"A".repeat(120),
+        urls:[{ name:"Khan bank", link:"khanbank://q?qPay_QRcode=1" }, { name:"Bad", link:"javascript:alert(1)" }], callbackUrl:data.callbackUrl };
+      invoices.set(invoice.invoiceId, invoice);
+      return Response.json(invoice, { status:201 });
+    }
+    if (path.startsWith("/qpay/invoices/")) return Response.json(invoices.get(path.split("/").at(-1)));
+    if (path === "/notify") { sms.push({ key:options.headers["Idempotency-Key"], ...JSON.parse(options.body) }); return Response.json({ status:"QUEUED" }, { status:202 }); }
+    return Response.json({}, { status:404 });
+  });
+  return { invoices, sms, creates:() => creates };
 }
 
 test("owner enrollment and catalog editing protect admin and publish linked looks", async () => {
@@ -59,61 +82,66 @@ test("owner enrollment and catalog editing protect admin and publish linked look
   assert.equal((await post(env,"/api/admin/product",{}, { ...owner, origin:"https://elsewhere.test" })).status,403);
 });
 
-test("Wire checkout reserves stock, replays safely and only trusts verified payment", async t => {
+test("QPay checkout reserves stock, replays safely and only trusts a verified paid invoice", async t => {
   const env = environment();
-  const intents = new Map();
-  let creates = 0;
-  t.mock.method(globalThis,"fetch",async (url, options) => {
-    assert.match(url,/^https:\/\/api\.wire\.mn\/v1\//);
-    const path = new URL(url).pathname;
-    if (path.endsWith("/payment_intents")) {
-      creates++;
-      const data = JSON.parse(options.body);
-      assert.equal(data.amount,59000);
-      assert.equal(data.currency,"MNT");
-      const intent = { id:"pi_fixture" + creates, amount:data.amount, currency:"MNT", status:"requires_payment_method" };
-      intents.set(intent.id,intent);
-      return Response.json(intent);
-    }
-    if (path.endsWith("/checkout/sessions")) {
-      const data = JSON.parse(options.body);
-      assert.match(data.success_url,/^https:\/\/repbish\.test\/order\//);
-      return Response.json({ payment_intent:data.payment_intent, url:"https://pay.wire.mn/c/fixture" });
-    }
-    return Response.json(intents.get(path.split("/").at(-1)));
-  });
+  const verify = fakeVerify(t);
   assert.equal((await setupOwner(env)).status,200);
   const product = await newProduct(env,1);
   const variant = product.variants[0];
   const id = crypto.randomUUID();
   const request = buyer(id,variant.id);
   assert.equal((await post({ ...env,CHECKOUT_ENABLED:"false" },"/api/checkout",request)).status,503);
-  const paidOrder = await post(env,"/api/checkout",request);
-  assert.equal(paidOrder.status,200,JSON.stringify(await paidOrder.clone().json()));
-  assert.equal((await paidOrder.json()).url,"https://pay.wire.mn/c/fixture");
+  const placed = await post(env,"/api/checkout",request);
+  assert.equal(placed.status,200,JSON.stringify(await placed.clone().json()));
+  assert.equal((await placed.json()).url,"https://repbish.test/order/" + id);
   assert.equal((await post(env,"/api/checkout",request)).status,200);
-  assert.equal(creates,1);
-  assert.equal((await post(env,"/api/checkout",buyer(crypto.randomUUID(),variant.id))).status,409);
-  const stale = await post(env,"/api/admin/product", { ...product, active:true, variants:[{ ...variant, active:true, stock:4 }] },owner);
-  assert.equal(stale.status,409);
-  const intent = intents.get("pi_fixture1");
-  assert.equal((await wireEvent(env,"payment_intent.succeeded",{ ...intent,status:"succeeded" },"f".repeat(64))).status,400);
+  assert.equal(verify.creates(),1,"a replayed checkout reuses its invoice");
+  const invoice = verify.invoices.get("inv1");
+  assert.equal(invoice.amount,59000);
+  assert.equal(invoice.callbackUrl,"https://repbish.test/webhooks/qpay?order=" + id);
+  assert.equal((await post(env,"/api/checkout",buyer(crypto.randomUUID(),variant.id))).status,409,"stock is held");
+  let order = await (await call(env,"/api/orders/" + id)).json();
+  assert.equal(order.status,"pending");
+  assert.equal(order.qpay.qr,"data:image/png;base64," + "A".repeat(120));
+  assert.deepEqual(order.qpay.links,[{ name:"Khan bank", link:"khanbank://q?qPay_QRcode=1" }],"script links are dropped");
+  assert.equal(order.number,id.slice(0,8).toUpperCase());
+  // a forged callback changes nothing, and a signed one still re-checks the invoice
+  assert.equal((await qpayCallback(env,id,{ ...invoice, status:"PAID" },"f".repeat(64))).status,401);
+  assert.equal((await qpayCallback(env,id,invoice)).status,200);
   assert.equal((await (await call(env,"/api/orders/" + id)).json()).status,"pending");
-  intent.status = "canceled";
-  assert.equal((await wireEvent(env,"payment_intent.canceled",intent)).status,200);
-  assert.equal((await wireEvent(env,"payment_intent.canceled",intent)).status,200);
-  assert.equal((await (await call(env,"/api/catalog")).json()).products[0].variants[0].stock,1);
-  const nextId = crypto.randomUUID();
-  assert.equal((await post(env,"/api/checkout",buyer(nextId,variant.id))).status,200);
-  const nextIntent = intents.get("pi_fixture2");
-  nextIntent.status = "succeeded";
-  assert.equal((await wireEvent(env,"payment_intent.succeeded",{ ...nextIntent,amount:1 })).status,409);
-  assert.equal((await wireEvent(env,"payment_intent.succeeded",nextIntent)).status,200);
-  assert.equal((await post(env,"/api/admin/ship",{ id:nextId,tracking:"TRACK-1" },owner)).status,200);
-  const result = await (await call(env,"/api/orders/" + nextId)).json();
-  assert.equal(result.status,"shipped");
-  assert.equal(result.tracking,"TRACK-1");
-  assert.equal("phone" in result,false);
+  invoice.status = "PAID"; invoice.amount = 1;
+  assert.equal((await qpayCallback(env,id,invoice)).status,409,"a wrong amount is refused");
+  invoice.amount = 59000;
+  assert.equal((await qpayCallback(env,id,invoice)).status,200);
+  order = await (await call(env,"/api/orders/" + id)).json();
+  assert.equal(order.status,"paid");
+  assert.equal(order.qpay,null);
+  assert.equal("phone" in order,false);
+  await qpayCallback(env,id,invoice);
+  assert.deepEqual(verify.sms.map(m => m.type),["order.confirmed"],"one confirmation SMS");
+  assert.deepEqual(verify.sms[0],{ key:id + "-order.confirmed", phone:"99112233", type:"order.confirmed", data:{ orderId:order.number } });
+  assert.equal((await post(env,"/api/admin/ship",{ id,tracking:"TRACK-1" },owner)).status,200);
+  const shipped = await (await call(env,"/api/orders/" + id)).json();
+  assert.equal(shipped.status,"shipped");
+  assert.equal(shipped.tracking,"TRACK-1");
+  assert.deepEqual(verify.sms.map(m => m.type),["order.confirmed","order.shipped"]);
+});
+
+test("an invoice paid after its stock hold lapsed still becomes a paid order", async t => {
+  const env = environment();
+  const verify = fakeVerify(t);
+  await setupOwner(env);
+  const product = await newProduct(env,2);
+  const id = crypto.randomUUID();
+  assert.equal((await post(env,"/api/checkout",buyer(id,product.variants[0].id))).status,200);
+  await env.DB.prepare("UPDATE orders SET expires=? WHERE id=?").bind(Math.floor(Date.now() / 1000) - 1, id).run();
+  assert.equal((await (await call(env,"/api/orders/" + id)).json()).status,"canceled");
+  assert.equal((await (await call(env,"/api/catalog")).json()).products[0].variants[0].stock,2,"the hold is released");
+  verify.invoices.get("inv1").status = "PAID";
+  assert.equal((await qpayCallback(env,id,verify.invoices.get("inv1"))).status,200);
+  assert.equal((await (await call(env,"/api/orders/" + id)).json()).status,"paid");
+  assert.equal((await (await call(env,"/api/catalog")).json()).products[0].variants[0].stock,1,"stock is taken back");
+  assert.equal(verify.sms.length,1);
 });
 
 test("product pages carry their own title and share-preview tags, and hide drafts", async () => {
@@ -192,8 +220,7 @@ test("admin can reorder, delete unordered products and delete looks", async () =
 
 test("a product that was ordered cannot be deleted", async t => {
   const env = environment();
-  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ id:"pi_fixture", client_secret:"x", status:"requires_payment_method",
-    amount:59000, currency:"MNT", url:"https://pay.wire.mn/c/fixture", payment_intent:"pi_fixture" }), { status:200, headers:{ "content-type":"application/json" } }));
+  fakeVerify(t);
   await setupOwner(env);
   const product = await newProduct(env);
   await post(env, "/api/checkout", buyer(crypto.randomUUID(), product.variants[0].id));

@@ -563,3 +563,13 @@ h1,.section-head h2,.shop-head h1,.info-body h1{letter-spacing:-.025em}
 .collection .garment-photo{pointer-events:none}
 .collection .garment.selected .garment-photo{pointer-events:auto}
 @media(hover:hover){.collection .garment:hover .garment-photo{pointer-events:auto}}
+
+/* ---------- QPay on the order page ---------- */
+.order-number{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.order-note{color:var(--muted);font-size:14px;max-width:42ch}
+.qpay{display:grid;gap:14px;justify-items:start;margin:22px 0 28px}
+.qpay img{width:240px;height:240px;image-rendering:pixelated;border:1px solid var(--line);padding:10px;background:#fff}
+.qpay-banks{display:flex;flex-wrap:wrap;gap:8px;max-width:520px}
+.qpay-banks a{border:1px solid var(--line);padding:9px 12px;font-size:13px;color:var(--ink);text-decoration:none}
+.qpay-banks a:hover{border-color:var(--ink)}
+@media(hover:hover) and (min-width:900px){.qpay-banks{display:none}}

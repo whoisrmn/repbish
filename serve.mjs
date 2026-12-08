@@ -8,7 +8,9 @@
 //   DATA_DIR        where the database and uploaded images live (default ./data)
 //   ADMIN_PASSWORD  password for /admin (user name "admin"); without it the admin is switched off
 //
-// Checkout stays off unless CHECKOUT_ENABLED, WIRE_API_KEY and WIRE_WEBHOOK_SECRET are set.
+// Checkout (QPay through Verify.MN) stays off unless CHECKOUT_ENABLED=true and VERIFY_API_KEY are set.
+// VERIFY_CALLBACK_SECRET lets Verify.MN confirm payments instantly; without it the order page's checks still do.
+// Order SMS go out through Verify.MN Notify unless VERIFY_SMS=false.
 import { createServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { timingSafeEqual, createHash } from "node:crypto";
@@ -39,8 +41,9 @@ const environment = {
   ADMIN_EMAIL: ownerEmail,
   BASE_PATH: process.env.BASE_PATH ?? "",
   CHECKOUT_ENABLED: process.env.CHECKOUT_ENABLED,
-  WIRE_API_KEY: process.env.WIRE_API_KEY,
-  WIRE_WEBHOOK_SECRET: process.env.WIRE_WEBHOOK_SECRET
+  VERIFY_API_KEY: process.env.VERIFY_API_KEY,
+  VERIFY_CALLBACK_SECRET: process.env.VERIFY_CALLBACK_SECRET,
+  VERIFY_SMS: process.env.VERIFY_SMS
 };
 
 const digest = text => createHash("sha256").update(text).digest();
@@ -57,8 +60,10 @@ const server = createServer(async (incoming, outgoing) => {
     const headers = new Headers();
     for (const [name, value] of Object.entries(incoming.headers)) {
       // identity headers only ever come from this server, never from the visitor
-      if (!name.startsWith("oai-") && value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+      if (!name.startsWith("oai-") && name !== "cf-connecting-ip" && value !== undefined) headers.set(name, Array.isArray(value) ? value.join(", ") : value);
     }
+    // Nginx sets X-Real-IP to the visitor's address; the worker limits open orders per address with it.
+    if (incoming.headers["x-real-ip"]) headers.set("cf-connecting-ip", String(incoming.headers["x-real-ip"]));
     if (url.pathname === "/admin" || url.pathname.startsWith("/api/admin/")) {
       if (!isOwner(incoming.headers.authorization)) {
         outgoing.writeHead(401, { "WWW-Authenticate": 'Basic realm="Repbish admin", charset="UTF-8"', "Content-Type": "text/plain; charset=utf-8" });

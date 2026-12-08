@@ -12,8 +12,8 @@ pages.fonts = Object.fromEntries(await Promise.all(["inter-latin","inter-latin-e
   [name, (await readFile(new URL("./src/fonts/" + name + ".woff2", import.meta.url))).toString("base64")]
 )));
 const server = await readFile(new URL("./src/worker.js", import.meta.url), "utf8");
-const wire = await readFile(new URL("./src/wire.js", import.meta.url), "utf8");
+const verify = await readFile(new URL("./src/verify.js", import.meta.url), "utf8");
 await mkdir("dist/server", { recursive: true });
 await mkdir("dist/.openai", { recursive: true });
-await writeFile("dist/server/index.js", "const assets = " + JSON.stringify(pages) + "\n" + wire + "\n" + server);
+await writeFile("dist/server/index.js", "const assets = " + JSON.stringify(pages) + "\n" + verify + "\n" + server);
 await copyFile(".openai/hosting.json", "dist/.openai/hosting.json");

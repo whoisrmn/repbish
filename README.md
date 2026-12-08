@@ -24,7 +24,7 @@ The default URL is `http://127.0.0.1:4317/`. The admin is at `/admin`. The previ
 
 ## Hosting and payments
 
-The build produces the Worker at `dist/server/index.js`. The hosting manifest declares the `DB` and `BUCKET` bindings. All four migrations in `drizzle/` (0001–0004) must be applied in order. 0003 adds the display order for products and looks, and 0004 adds per-product size charts; apply them to the hosted D1 database before deploying this version.
+The build produces the Worker at `dist/server/index.js`. The hosting manifest declares the `DB` and `BUCKET` bindings. All five migrations in `drizzle/` (0001–0005) must be applied in order. 0003 adds the display order for products and looks, 0004 adds per-product size charts and 0005 adds the QPay invoice fields to orders; apply them to the hosted D1 database before deploying this version. The Node server (`serve.mjs`) applies them by itself.
 
 The hosted owner claims the admin by opening `/admin` while the Site is confirmed owner-private and `OWNER_PRIVATE_SETUP=true`. The stable Site user ID is stored in D1. Disable `OWNER_PRIVATE_SETUP` before switching to public access. For deployments with a trusted identity gateway, `ADMIN_EMAIL` can instead allow exactly one gateway-verified account.
 
@@ -32,13 +32,14 @@ Configure the following in the hosting service’s private runtime environment:
 
 | Key | Value |
 | --- | --- |
-| `WIRE_API_KEY` | The Wire project’s secret API key |
-| `WIRE_WEBHOOK_SECRET` | The signing secret for this Site’s verified Wire webhook |
+| `VERIFY_API_KEY` | The Verify.MN project’s API key (`vrf_…`), with QPay and Notify switched on |
+| `VERIFY_CALLBACK_SECRET` | The project’s callback secret (Connection section); lets Verify.MN confirm payments instantly |
+| `VERIFY_SMS` | Optional; `false` stops order SMS |
 | `CHECKOUT_ENABLED` | Set to `true` when the merchant is ready to accept payments |
 
-Register `https://YOUR-STORE/webhooks/wire` in the Wire project, subscribe to `payment_intent.succeeded` and `payment_intent.canceled`, and verify the endpoint in Wire. The success or cancel redirect only opens the order-status page. The backend confirms Wire’s payment status and amount independently.
+Payments go through QPay via [Verify.MN](https://verify.mn). Checkout creates a QPay invoice and opens the order page, which shows the QR code and bank-app buttons and re-checks the invoice every 3 seconds. Each invoice also carries the callback `https://YOUR-STORE/webhooks/qpay?order=<id>`; the server checks its `x-verify-signature` and then asks Verify.MN for the invoice again, so an order is marked paid only when its own invoice is PAID for exactly the order amount. Stock is held for an hour; an invoice paid after that still becomes a paid order and takes its stock back. When a payment is confirmed the buyer gets the `order.confirmed` SMS, and `order.shipped` when the admin marks the order shipped (70 ₮ each, from the Verify.MN balance). The project needs a payout bank account (for QPay) and an approved SMS brand name (for Notify).
 
-Checkout accepts a Mongolian phone number and a local province or Ulaanbaatar address. Delivery is free nationwide. The tests use stubbed Wire responses and signed fixtures. Live payment and production DNS must be verified with the actual merchant account and domain before launch.
+Checkout accepts a Mongolian phone number and a local province or Ulaanbaatar address. Delivery is free nationwide. The tests use a stubbed Verify.MN API and signed callback fixtures. Live payment and production DNS must be verified with the actual merchant account and domain before launch.
 
 ## Self-hosting on a VPS (Node + Nginx)
 
@@ -52,4 +53,4 @@ PORT=4320 PUBLIC_ORIGIN=https://larp1t.space BASE_PATH=/repbish DATA_DIR=./data 
 - `BASE_PATH` makes every page carry `<base href="/repbish/">`; all storefront links are relative, so the same build also works at a domain root (`BASE_PATH` empty).
 - Nginx proxies `location /repbish/ { proxy_pass http://127.0.0.1:4320/; }` (the trailing slash strips the prefix). Allow uploads with `client_max_body_size 5m`.
 - `/admin` asks for HTTP Basic auth: user `admin`, password `ADMIN_PASSWORD`. Visitor-supplied `oai-*` identity headers are always dropped. Without `ADMIN_PASSWORD` the admin is off.
-- Checkout stays off until `CHECKOUT_ENABLED=true`, `WIRE_API_KEY` and `WIRE_WEBHOOK_SECRET` are set.
+- Checkout stays off until `CHECKOUT_ENABLED=true` and `VERIFY_API_KEY` are set.

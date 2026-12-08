@@ -67,8 +67,10 @@ async function requestJson(request) {
   return data;
 }
 function checkoutReady(env) {
-  return env.CHECKOUT_ENABLED === "true" && Boolean(env.WIRE_API_KEY && env.WIRE_WEBHOOK_SECRET);
+  return env.CHECKOUT_ENABLED === "true" && Boolean(env.VERIFY_API_KEY);
 }
+// Short order number shown to the buyer and in SMS (Verify.MN allows up to 16 latin letters and digits).
+const orderNumber = id => id.slice(0, 8).toUpperCase();
 async function adminAllowed(request, env, enroll = false) {
   const user = request.headers.get("oai-authenticated-user-id");
   const email = request.headers.get("oai-authenticated-user-email");
@@ -251,7 +253,7 @@ async function reserveOrder(env, data, fingerprint, shopperKey) {
   try {
     await env.DB.batch([
       statement(env, "INSERT INTO orders(id,fingerprint,created,expires,status,amount,buyer,phone,province,address,shopper_key) VALUES(?,?,?,?,'pending',?,?,?,?,?,?)",
-        data.id, fingerprint, now, now + 1800, amount, data.buyer, data.phone, data.province, data.address, shopperKey),
+        data.id, fingerprint, now, now + 3600, amount, data.buyer, data.phone, data.province, data.address, shopperKey),
       ...itemWrites
     ]);
   } catch (error) {
@@ -264,20 +266,49 @@ async function reserveOrder(env, data, fingerprint, shopperKey) {
   return first(env, "SELECT * FROM orders WHERE id=?", data.id);
 }
 
-async function applyPayment(env, order, intent) {
-  check(intent.id === order.wire_id && intent.amount === order.amount && intent.currency === "MNT", "Төлбөрийн төлөв таарахгүй байна.", 409);
-  if (intent.status === "succeeded" || intent.status === "canceled") {
-    await run(env, "UPDATE orders SET status=? WHERE id=? AND status='pending'",
-      intent.status === "succeeded" ? "paid" : "canceled", order.id);
+// Order SMS through Verify.MN Notify (fixed templates, 70 ₮ each). Each message type goes out at most once per order;
+// a failed SMS is logged and never blocks the order.
+async function sendSms(env, order, type) {
+  if (!env.VERIFY_API_KEY || env.VERIFY_SMS === "false" || String(order.sms_sent ?? "").split(",").includes(type)) return;
+  try {
+    await verifyRequest(env, "/notify", { phone: order.phone, type, data: { orderId: orderNumber(order.id) } }, order.id + "-" + type);
+    await run(env, "UPDATE orders SET sms_sent = CASE WHEN sms_sent = '' THEN ? ELSE sms_sent || ',' || ? END WHERE id=?", type, type, order.id);
+  } catch (error) {
+    console.error("Order SMS not sent:", error.message);
+  }
+}
+
+// Trust only the invoice as Verify.MN reports it: the order's own invoice, PAID, for exactly the order amount.
+async function applyInvoice(env, order, invoice) {
+  check(invoice?.invoiceId === order.qpay_invoice, "Төлбөрийн төлөв таарахгүй байна.", 409);
+  if (invoice.status === "PAID") {
+    check(invoice.amount === order.amount, "Төлбөрийн дүн таарахгүй байна.", 409);
+    let changed = (await run(env, "UPDATE orders SET status='paid' WHERE id=? AND status='pending'", order.id)).meta.changes;
+    if (!changed) {
+      // Paid after the stock hold lapsed: the buyer's money is in, so the order stands and its stock is taken back.
+      const items = await rows(env, "SELECT variant_id, quantity FROM order_items WHERE order_id=?", order.id);
+      const result = await env.DB.batch([
+        ...items.map(item => statement(env, "UPDATE variants SET stock = max(stock - ?, 0), version = version + 1 WHERE id=? AND EXISTS (SELECT 1 FROM orders WHERE id=? AND status='canceled')",
+          item.quantity, item.variant_id, order.id)),
+        statement(env, "UPDATE orders SET status='paid' WHERE id=? AND status='canceled'", order.id)
+      ]);
+      changed = result.at(-1).meta.changes;
+      if (changed) console.error("Order " + orderNumber(order.id) + " was paid after its hold expired; check stock.");
+    }
+    if (changed) await sendSms(env, order, "order.confirmed");
+  } else if (invoice.status === "EXPIRED") {
+    await run(env, "UPDATE orders SET status='canceled' WHERE id=? AND status='pending'", order.id);
   }
 }
 async function refreshOrder(env, order) {
-  if (order.status !== "pending") return order;
-  if (order.wire_id && env.WIRE_API_KEY) {
-    const intent = await wireRequest(env, "/payment_intents/" + order.wire_id);
-    await applyPayment(env, order, intent);
-  } else if (!order.wire_id && order.expires <= nowSeconds()) {
-    await run(env, "UPDATE orders SET status='canceled' WHERE id=? AND status='pending' AND wire_id IS NULL", order.id);
+  const latePayment = order.status === "canceled" && order.qpay_invoice && order.created > nowSeconds() - 90_000;
+  if (order.status !== "pending" && !latePayment) return order;
+  if (order.qpay_invoice && env.VERIFY_API_KEY) {
+    await applyInvoice(env, order, await verifyRequest(env, "/qpay/invoices/" + encodeURIComponent(order.qpay_invoice)));
+    order = await first(env, "SELECT * FROM orders WHERE id=?", order.id);
+  }
+  if (order.status === "pending" && order.expires <= nowSeconds()) {
+    await run(env, "UPDATE orders SET status='canceled' WHERE id=? AND status='pending'", order.id);
   }
   return first(env, "SELECT * FROM orders WHERE id=?", order.id);
 }
@@ -289,53 +320,43 @@ async function startCheckout(env, data, origin, address) {
   check(checkoutReady(env), "Онлайн төлбөр удахгүй нээгдэнэ.", 503);
   const checkout = validatedCheckout(data);
   const fingerprint = await hashHex(JSON.stringify(checkout));
-  const shopperKey = address ? await hashHex(env.WIRE_WEBHOOK_SECRET + ":" + address) : null;
+  const shopperKey = address ? await hashHex(env.VERIFY_API_KEY + ":" + address) : null;
   const existing = await first(env, "SELECT * FROM orders WHERE id=?", checkout.id);
   const order = existing ?? await reserveOrder(env, checkout, fingerprint, shopperKey);
   check(order.fingerprint === fingerprint, "Захиалгын мэдээлэл өөрчлөгдсөн байна.", 409);
-  if (order.status === "paid" || order.status === "shipped") return { url: origin + "/order/" + order.id };
+  const orderUrl = origin + "/order/" + order.id;
+  if (order.status === "paid" || order.status === "shipped" || order.qpay_invoice) return { url: orderUrl };
   check(order.status === "pending" && order.expires > nowSeconds(), "Төлбөрийн хугацаа дууссан. Шинээр захиална уу.", 410);
-  if (order.checkout_url) return { url: order.checkout_url };
+  check(order.expires - nowSeconds() > 300, "Төлбөрийн хугацаа дуусаж байна. Хэсэг хугацааны дараа дахин оролдоно уу.", 410);
+  let invoice;
   try {
-    let paymentId = order.wire_id;
-    if (!paymentId) {
-      check(order.expires - nowSeconds() > 300, "Төлбөрийн хугацаа дуусаж байна. Хэсэг хугацааны дараа дахин оролдоно уу.", 410);
-      const intent = await wireRequest(env, "/payment_intents", {
-        amount: order.amount, currency: "MNT", description: "Repbish " + order.id.slice(0, 8),
-        expires_at: order.expires, metadata: { order_id: order.id }
-      }, order.id + "-intent");
-      check(wireIdPattern.test(intent.id) && intent.currency === "MNT" && intent.amount === order.amount, "Төлбөрийн мэдээлэл таарахгүй байна.", 502);
-      paymentId = intent.id;
-      const saved = await run(env, "UPDATE orders SET wire_id=? WHERE id=? AND status='pending' AND (wire_id IS NULL OR wire_id=?)", paymentId, order.id, paymentId);
-      check(saved.meta.changes, "Захиалга идэвхгүй болсон байна.", 409);
-    }
-    const orderUrl = origin + "/order/" + order.id;
-    const session = await wireRequest(env, "/checkout/sessions", {
-      payment_intent: paymentId, success_url: orderUrl, cancel_url: orderUrl
-    }, order.id + "-checkout");
-    const paymentUrl = new URL(session.url);
-    check(paymentUrl.origin === "https://pay.wire.mn" && paymentUrl.pathname.startsWith("/c/") && session.payment_intent === paymentId, "Төлбөрийн хаяг буруу байна.", 502);
-    await run(env, "UPDATE orders SET checkout_url=? WHERE id=? AND status='pending'", paymentUrl.href, order.id);
-    return { url: paymentUrl.href };
+    // Verify.MN only calls back to https addresses; without a callback secret the order page's status checks still confirm payment.
+    const callbackUrl = env.VERIFY_CALLBACK_SECRET && origin.startsWith("https://") ? origin + "/webhooks/qpay?order=" + order.id : undefined;
+    invoice = await verifyRequest(env, "/qpay/invoices", { amount: order.amount, description: "Repbish " + orderNumber(order.id), callbackUrl },
+      order.id + "-qpay");
   } catch (error) {
-    if (error instanceof HttpError) throw error;
-    console.error("Wire checkout unavailable:", error.message);
-    throw new HttpError(502, "Wire төлбөр нээхэд алдаа гарлаа. Дахин оролдоно уу.");
+    console.error("QPay invoice unavailable:", error.message);
+    throw new HttpError(502, "QPay нэхэмжлэх үүсгэхэд алдаа гарлаа. Дахин оролдоно уу.");
   }
+  check(invoiceIdPattern.test(invoice.invoiceId ?? "") && invoice.amount === order.amount, "Төлбөрийн мэдээлэл таарахгүй байна.", 502);
+  const qr = typeof invoice.qrImage === "string" && /^[A-Za-z0-9+/=]{100,400000}$/.test(invoice.qrImage) ? invoice.qrImage : null;
+  await run(env, "UPDATE orders SET qpay_invoice=?, qpay_qr=?, qpay_links=? WHERE id=? AND status='pending' AND qpay_invoice IS NULL",
+    invoice.invoiceId, qr, JSON.stringify(bankLinks(invoice.urls)), order.id);
+  const saved = await first(env, "SELECT qpay_invoice FROM orders WHERE id=?", order.id);
+  check(saved?.qpay_invoice === invoice.invoiceId, "Захиалга идэвхгүй болсон байна.", 409);
+  return { url: orderUrl };
 }
 
-async function wireWebhook(request, env) {
-  const body = await readBody(request, 65_536);
-  check(await verifyWire(env.WIRE_WEBHOOK_SECRET, request.headers.get("WirePayment-Signature") ?? "", body), "Invalid signature", 400);
-  const event = decodeJson(body);
-  if (event?.type === "endpoint.verification") return json({ ok: true });
-  if (event?.type === "payment_intent.succeeded" || event?.type === "payment_intent.canceled") {
-    const intent = event.data;
-    const expectedStatus = event.type === "payment_intent.succeeded" ? "succeeded" : "canceled";
-    check(intent && wireIdPattern.test(intent.id) && intent.status === expectedStatus);
-    const order = await first(env, "SELECT * FROM orders WHERE wire_id=?", intent.id);
-    if (order) await applyPayment(env, order, intent);
-  }
+// Verify.MN calls GET <callbackUrl>&invoiceId=…&status=PAID… when an invoice is paid. The signature is checked against the
+// URL as Verify.MN sent it (with the store's sub-path), then the invoice is looked up again before anything changes.
+async function qpayCallback(request, env, url) {
+  check(env.VERIFY_CALLBACK_SECRET, "Callback is not configured.", 503);
+  const target = basePath + url.pathname + url.search;
+  check(await verifyCallback(env.VERIFY_CALLBACK_SECRET, request.headers.get("x-verify-signature") ?? "", target), "Invalid signature", 401);
+  const id = url.searchParams.get("order") ?? "";
+  check(uuid.test(id));
+  const order = await first(env, "SELECT * FROM orders WHERE id=?", id);
+  if (order?.qpay_invoice) await refreshOrder(env, order);
   return json({ ok: true });
 }
 const escapeHtml = value => String(value ?? "").replace(/[&<>"']/g, char => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" })[char]);
@@ -469,13 +490,15 @@ export default {
         if (checkoutReady(env)) ctx?.waitUntil(reconcileExpired(env));
         return json(await startCheckout(env, await requestJson(request), site, request.headers.get("CF-Connecting-IP")));
       }
-      if (method === "POST" && path === "/webhooks/wire") return await wireWebhook(request, env);
+      if (method === "GET" && path === "/webhooks/qpay") return await qpayCallback(request, env, url);
       if (method === "GET" && route.length === 4 && route[2] === "orders" && route[1] === "api" && uuid.test(route[3])) {
         let order = await first(env, "SELECT * FROM orders WHERE id=?", route[3]);
         check(order, "Захиалга олдсонгүй.", 404);
-        try { order = await refreshOrder(env, order); } catch { /* Signed events can reconcile independently. */ }
-        return json({ id: order.id, status: order.status, amount: order.amount, tracking: order.tracking,
-          payment: order.status === "pending" && order.expires > nowSeconds() ? order.checkout_url : null });
+        try { order = await refreshOrder(env, order); } catch { /* the signed callback or the next check confirms it */ }
+        const awaiting = order.status === "pending" && order.expires > nowSeconds() && order.qpay_invoice;
+        return json({ id: order.id, number: orderNumber(order.id), status: order.status, amount: order.amount, tracking: order.tracking,
+          expires: order.expires, qpay: awaiting ? { qr: order.qpay_qr ? "data:image/png;base64," + order.qpay_qr : null,
+            links: JSON.parse(order.qpay_links ?? "[]") } : null });
       }
       if (path.startsWith("/api/admin/")) {
         check(await adminAllowed(request, env), "Хандах эрхгүй байна.", 403);
@@ -500,12 +523,13 @@ export default {
           const data = await requestJson(request);
           check(uuid.test(data.id));
           const order = await first(env, "SELECT * FROM orders WHERE id=? AND status='paid'", data.id);
-          check(order && env.WIRE_API_KEY, "Баталгаажсан төлбөртэй захиалга олдсонгүй.", 409);
-          const intent = await wireRequest(env, "/payment_intents/" + order.wire_id);
-          check(intent.status === "succeeded" && intent.id === order.wire_id && intent.amount === order.amount && intent.currency === "MNT", "Төлбөр баталгаажаагүй байна.", 409);
+          check(order?.qpay_invoice && env.VERIFY_API_KEY, "Баталгаажсан төлбөртэй захиалга олдсонгүй.", 409);
+          const invoice = await verifyRequest(env, "/qpay/invoices/" + encodeURIComponent(order.qpay_invoice));
+          check(invoice.status === "PAID" && invoice.invoiceId === order.qpay_invoice && invoice.amount === order.amount, "Төлбөр баталгаажаагүй байна.", 409);
           const tracking = textField(data.tracking ?? "", 100, 0) || null;
           const saved = await run(env, "UPDATE orders SET status='shipped',tracking=? WHERE id=? AND status='paid'", tracking, data.id);
           check(saved.meta.changes, "Захиалгын төлөв өөрчлөгдсөн байна.", 409);
+          await sendSms(env, order, "order.shipped");
           return json({ ok: true });
         }
       }

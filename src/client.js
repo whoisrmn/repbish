@@ -694,29 +694,53 @@ checkoutForm.addEventListener("submit", async event => {
     button.disabled = false;
   }
 });
-async function orderStatus(id) {
+// Order page: while the QPay invoice is open it shows the QR (scan with any bank app) and, on phones, buttons that
+// open each bank app directly; it re-checks every 3 seconds until the payment is confirmed.
+let orderPoll;
+async function orderStatus(id, quiet = false) {
   const area = $("#order-result");
   const button = $("#check-order");
+  clearTimeout(orderPoll);
   button.disabled = true;
   try {
     const info = await api("api/orders/" + encodeURIComponent(id));
     const names = { pending:"Төлбөр хүлээгдэж байна", paid:"Төлбөр баталгаажлаа", shipped:"Хүргэлтэд гарсан", canceled:"Захиалга цуцлагдсан" };
-    area.replaceChildren();
-    const status = document.createElement("p");
-    status.textContent = names[info.status] + " · " + money(info.amount);
-    area.append(status);
-    if (info.tracking) {
-      const tracking = document.createElement("p");
-      tracking.textContent = "Хүргэлтийн дугаар " + info.tracking;
-      area.append(tracking);
+    const parts = [];
+    const line = (text, className) => { const p = document.createElement("p"); p.textContent = text; if (className) p.className = className; parts.push(p); };
+    line("Захиалга №" + info.number, "order-number");
+    line(names[info.status] + " · " + money(info.amount));
+    if (info.status === "paid") line("Баярлалаа! Баталгаажсан тухай SMS таны утсанд очно. Бид удахгүй холбогдоно.", "order-note");
+    if (info.tracking) line("Хүргэлтийн дугаар " + info.tracking);
+    if (info.qpay) {
+      const pay = document.createElement("div");
+      pay.className = "qpay";
+      if (info.qpay.qr) {
+        const qr = new Image();
+        qr.src = info.qpay.qr;
+        qr.alt = "QPay QR код";
+        qr.width = qr.height = 240;
+        pay.append(qr);
+      }
+      const how = document.createElement("p");
+      how.className = "order-note";
+      how.textContent = "Банкны аппаараа QR кодыг уншуулж төлнө үү. Төлбөр ормогц энэ хуудас өөрөө шинэчлэгдэнэ.";
+      pay.append(how);
+      if (info.qpay.links.length) {
+        const banks = document.createElement("div");
+        banks.className = "qpay-banks";
+        for (const bank of info.qpay.links) {
+          const link = document.createElement("a");
+          link.href = bank.link;
+          link.rel = "noopener";
+          link.textContent = bank.name;
+          banks.append(link);
+        }
+        pay.append(banks);
+      }
+      parts.push(pay);
     }
-    if (info.payment) {
-      const link = document.createElement("a");
-      link.href = info.payment;
-      link.className = "quiet-link";
-      link.textContent = "Wire төлбөр рүү буцах";
-      area.append(link);
-    }
+    area.replaceChildren(...parts);
+    if (info.status === "pending" && info.qpay) orderPoll = setTimeout(() => { if (!document.hidden) orderStatus(id, true); else orderPoll = setTimeout(() => orderStatus(id, true), 3000); }, 3000);
     if (info.status === "paid" || info.status === "shipped") {
       try {
         const key = "repbish-order-" + id;
@@ -729,7 +753,10 @@ async function orderStatus(id) {
         saveCart();
       } catch {}
     }
-  } catch (error) { area.textContent = error.message; }
+  } catch (error) {
+    if (!quiet) area.textContent = error.message;
+    else orderPoll = setTimeout(() => orderStatus(id, true), 6000);
+  }
   finally { button.disabled = false; }
 }
 // ---------- store information pages (/info/:slug) ----------
@@ -740,7 +767,7 @@ const infoPages = {
     '<p class="info-lead">Монгол даяар хүргэлт <strong>үнэгүй</strong>.</p>' +
     '<h2>Хэдэн өдөрт хүргэх вэ</h2><ul><li>Улаанбаатар: ' + fill("1–2") + ' ажлын өдөр</li><li>Орон нутаг: ' + fill("3–7") +
     ' ажлын өдөр, ' + fill("унаа / шуудан") + '-аар</li></ul>' +
-    '<h2>Хэрхэн явагдах вэ</h2><ol><li>Төлбөр Wire-ээр баталгаажсаны дараа захиалга бэлтгэгдэнэ.</li>' +
+    '<h2>Хэрхэн явагдах вэ</h2><ol><li>QPay-ээр төлбөр баталгаажмагц танд SMS очиж, захиалга бэлтгэгдэнэ.</li>' +
     '<li>Илгээхээс өмнө бид таны утсаар холбогдож хаягаа баталгаажуулна.</li>' +
     '<li>Хүргэлтийн дугаар гарвал захиалгын хуудсанд харагдана.</li></ol>' +
     '<h2>Асуулт байвал</h2><p><a href="info/contact">Холбоо барих</a> хуудсанд байгаа утсаар захиалгын дугаараа хэлж холбогдоорой.</p>' },
@@ -755,7 +782,7 @@ const infoPages = {
     '<p class="info-lead">Repbish таны мэдээллийг зөвхөн захиалгыг тань хүргэхэд ашиглана.</p>' +
     '<h2>Бид юу цуглуулдаг вэ</h2><ul><li>Нэр, утасны дугаар, хүргэлтийн хаяг — захиалга хүргэх, тантай холбогдоход</li>' +
     '<li>Захиалсан бараа, дүн, төлбөрийн төлөв</li></ul>' +
-    '<h2>Төлбөр</h2><p>Төлбөрийг Wire.mn-ийн хуудсаар хийнэ. Таны картын мэдээллийг Repbish хардаггүй, хадгалдаггүй.</p>' +
+    '<h2>Төлбөр</h2><p>Төлбөрийг QPay-ээр, өөрийн банкны аппаар хийнэ. Таны банкны мэдээллийг Repbish хардаггүй, хадгалдаггүй. Захиалгын SMS-ийг Verify.MN-ээр илгээдэг.</p>' +
     '<h2>Сагс</h2><p>Сагсанд хийсэн бараа зөвхөн таны хөтөч дээр хадгалагдана.</p>' +
     '<h2>Хэнтэй хуваалцдаг вэ</h2><p>Таны мэдээллийг худалдахгүй. Хүргэлт хийх ' + fill("хүргэлтийн компани") + '-д зөвхөн нэр, утас, хаягийг өгнө.</p>' +
     '<h2>Таны эрх</h2><p>Мэдээллээ харах, засах, устгуулахыг хүсвэл <a href="info/contact">бидэнтэй холбогдоорой</a>.</p>' },
